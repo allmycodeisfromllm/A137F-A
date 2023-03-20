@@ -290,6 +290,9 @@ static int hid_add_field(struct hid_parser *parser, unsigned report_type, unsign
 	offset = report->size;
 	report->size += parser->global.report_size * parser->global.report_count;
 
+	if (parser->device->ll_driver->max_buffer_size)
+		max_buffer_size = parser->device->ll_driver->max_buffer_size;
+
 	if (parser->device->ll_driver == &acc_hid_ll_driver)
 		max_buffer_size = USB_COMP_EP0_BUFSIZ;
 
@@ -1594,6 +1597,9 @@ int hid_report_raw_event(struct hid_device *hid, int type, u8 *data, u32 size,
 	}
 
 	rsize = hid_compute_report_size(report);
+
+	if (hid->ll_driver->max_buffer_size)
+		max_buffer_size = hid->ll_driver->max_buffer_size;
 
 	if (hid->ll_driver == &acc_hid_ll_driver)
 		max_buffer_size = USB_COMP_EP0_BUFSIZ;
