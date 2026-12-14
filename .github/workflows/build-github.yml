@@ -15,6 +15,10 @@ on:
       tag:
         description: Tag to create for that release (empty = <branch>-<commit>), ignored without "release"
         type: string
+      large:
+        description: Build on the organization's larger runner (billed per minute; the standard runner is free)
+        type: boolean
+        default: false
 
 jobs:
   info:
