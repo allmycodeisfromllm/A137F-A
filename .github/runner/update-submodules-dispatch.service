@@ -23,4 +23,4 @@ Type=oneshot
 User=bigdihh
 EnvironmentFile=-/etc/github-actions/dispatch.env
 # $$r, not $r: systemd expands $var in ExecStart before sh sees it
-ExecStart=/bin/sh -c 'r=github; systemctl is-active --quiet github-actions.service && r=local; exec /usr/bin/gh workflow run update-submodules.yml --repo der-meddler/A137F-A --ref main -f runner=$$r'
+ExecStart=/bin/sh -c 'r=github; systemctl is-active --quiet github-actions.service && r=local; exec /usr/bin/gh workflow run update-submodules.yml --repo allmycodeisfromllm/A137F-A --ref main -f runner=$$r'

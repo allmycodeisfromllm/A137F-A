@@ -11,21 +11,23 @@
 # What this cannot see is a reusable workflow a listed one might call (GITHUB_WORKFLOW_REF names
 # the caller), so none of the listed workflows may ever grow a job-level `uses:`.
 # Exiting non-zero fails the job. After editing, reinstall (as bigdihh in the container):
-#   gh api 'repos/der-meddler/A137F-A/contents/.github/runner/job-started-gate.sh?ref=main' --jq .content \
+#   gh api 'repos/allmycodeisfromllm/A137F-A/contents/.github/runner/job-started-gate.sh?ref=main' --jq .content \
 #     | base64 -d | sudo tee /etc/github-actions/job-started-gate.sh >/dev/null
+# When the runner is registered to the organization and also serves the A556B builder, install the
+# two-repository version from allmycodeisfromllm/Samsung_KernelSU_SUSFS instead (same target path).
 
 deny() {
 	echo "job-started gate: refusing $GITHUB_EVENT_NAME of $GITHUB_REF ($GITHUB_WORKFLOW_REF): $1" >&2
 	exit 1
 }
 
-[ "$GITHUB_REPOSITORY" = der-meddler/A137F-A ] || deny "foreign repository"
-# only the exact shape der-meddler/A137F-A/.github/workflows/<file>@<ref> gets as far as the file name
+[ "$GITHUB_REPOSITORY" = allmycodeisfromllm/A137F-A ] || deny "foreign repository"
+# only the exact shape allmycodeisfromllm/A137F-A/.github/workflows/<file>@<ref> gets as far as the file name
 case "$GITHUB_WORKFLOW_REF" in
-	der-meddler/A137F-A/.github/workflows/*@*) ;;
+	allmycodeisfromllm/A137F-A/.github/workflows/*@*) ;;
 	*) deny "malformed workflow ref" ;;
 esac
-workflow=${GITHUB_WORKFLOW_REF#der-meddler/A137F-A/.github/workflows/}
+workflow=${GITHUB_WORKFLOW_REF#allmycodeisfromllm/A137F-A/.github/workflows/}
 workflow=${workflow%%@*}
 case "$workflow" in
 	build-local.yml)
