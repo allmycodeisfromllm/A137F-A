@@ -134,7 +134,7 @@ jobs:
       - name: Checkout AnyKernel3
         uses: actions/checkout@v7
         with:
-          repository: der-meddler/AK3-osm0sis
+          repository: allmycodeisfromllm/AK3-osm0sis
           ref: a137f
           path: ak3
           persist-credentials: false
