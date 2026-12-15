@@ -2,9 +2,9 @@ name: Build kernel (GitHub)
 
 # Builds on GitHub's own hosted runner (ubuntu-latest) instead of Namespace or the self-hosted one:
 # free for a public repo and independent of both, but slower (4 cores). Tick "large" on a manual
-# run for the organization's larger GitHub-hosted runner instead: more cores for make -j, but
-# billed per minute even for a public repo, and it only exists while the repository belongs to an
-# organization on GitHub Team (runner name: the LARGE_RUNNER variable, default "kernel-large").
+# run for one of the organization's larger GitHub-hosted runners instead, kernel-<large_size>
+# (8 to 96 cores): more cores for make -j, but billed per minute even for a public repo, and
+# they only exist while the repository belongs to an organization on GitHub Team.
 # Triggers:
 #   push github-build-<anything> tag  test build, zip uploaded as a workflow artifact
 #   push any other github- tag        build + GitHub release with the zip attached
@@ -31,6 +31,11 @@ on:
         description: Build on the organization's larger runner (billed per minute; the standard runner is free)
         type: boolean
         default: false
+      large_size:
+        description: Size of that larger runner, billed per minute (8-core $0.022, 16-core $0.042, 32-core $0.082, 64-core $0.162, 96-core $0.252), ignored without "large"
+        type: choice
+        options: [8-core, 16-core, 32-core, 64-core, 96-core]
+        default: 16-core
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -43,7 +48,7 @@ jobs:
     # explanation, instead of the job waiting a day for a runner that cannot exist.
     runs-on: >-
       ${{ inputs.large && github.event.repository.owner.type == 'Organization'
-      && (vars.LARGE_RUNNER || 'kernel-large') || 'ubuntu-latest' }}
+      && format('kernel-{0}', inputs.large_size) || 'ubuntu-latest' }}
     timeout-minutes: 90 # only stops a hung job; standard minutes are free here, the larger runner bills per minute
     permissions:
       contents: write # creating the release tag and publishing the release
