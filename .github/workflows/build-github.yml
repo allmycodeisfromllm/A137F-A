@@ -19,6 +19,11 @@ on:
         description: Build on the organization's larger runner (billed per minute; the standard runner is free)
         type: boolean
         default: false
+      large_size:
+        description: Size of that larger runner, billed per minute (8-core $0.022, 16-core $0.042, 32-core $0.082, 64-core $0.162, 96-core $0.252), ignored without "large"
+        type: choice
+        options: [8-core, 16-core, 32-core, 64-core, 96-core]
+        default: 16-core
 
 jobs:
   info:
