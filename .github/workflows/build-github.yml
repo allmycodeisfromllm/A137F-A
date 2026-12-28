@@ -161,8 +161,8 @@ jobs:
             sed -i "s|^Branch: .*|Commit: ${GITHUB_SHA::8}|" ak3/version
           fi
           rm -rf dist && mkdir dist
-          ak3/pack.sh kernel/out/arch/arm64/boot/Image.gz "dist/A137F-ReSukiSU-$id.zip"
-          echo "zip=dist/A137F-ReSukiSU-$id.zip" >> "$GITHUB_OUTPUT"
+          ak3/pack.sh kernel/out/arch/arm64/boot/Image.gz "dist/A137F-ReSukiSU-$id-AnyKernel3.zip"
+          echo "zip=dist/A137F-ReSukiSU-$id-AnyKernel3.zip" >> "$GITHUB_OUTPUT"
 
       # uploaded as the flashable zip itself (no extra zip around it), download with gh run download
       - name: Upload zip
