@@ -11,7 +11,10 @@ name: Update submodules
 # every branch below, the job reads .gitmodules, looks up the tip of each submodule's tracked
 # branch (the one named in .gitmodules, else the submodule repo's default branch) and, where a pin
 # is behind, writes a commit through the Git Data API that moves the gitlink and fast-forwards the
-# branch. Branches without .gitmodules (main) are skipped. Triggers:
+# branch. Branches without .gitmodules (main) are skipped. KernelSU stops the build when a symbol
+# it links against is still static in the kernel, so it only moves once the branch exports all of
+# them; until then it stays put, the other pins still move, and the run fails naming the line to
+# change. Triggers:
 #   dispatch from the container  the systemd timer in .github/runner/ (update-submodules-dispatch.*)
 #                                runs `gh workflow run` at 04:23 UTC; that dispatch runs on the
 #                                self-hosted runner (input runner=local) and starts within seconds
@@ -180,8 +183,80 @@ jobs:
               }
               return tips.get(key);
             };
+            // a file's text at a commit, null when it isn't there
+            const readText = async ({ owner, repo }, path, ref) => {
+              try {
+                const { data } = await github.rest.repos.getContent({ owner, repo, path, ref });
+                if (data.encoding !== 'base64') throw new Error(`${owner}/${repo}: can't read ${path}`);
+                return Buffer.from(data.content, 'base64').toString();
+              } catch (e) {
+                if (e.status !== 404) throw e;
+                return null;
+              }
+            };
+
+            // KernelSU's list of the symbols that must not be static: check_symbol_export calls, some
+            // inside ifeq/ifneq. It is read here the way make would, but only as text: nothing from the
+            // submodule is run, because this job's token can write to the repo. read(path) returns a
+            // kernel file. Returns one line per problem, none when every symbol is exported
+            const EXPORTS = 'kernel/tools/static_export_check.mk';
+            const exportProblems = async (list, read) => {
+              const unsure = (why) => `can't tell whether it builds: its ${EXPORTS} ${why}`;
+              if (list === null) return [unsure('is gone')];
+              const is = { lt: (a, b) => a < b, le: (a, b) => a <= b, gt: (a, b) => a > b, ge: (a, b) => a >= b };
+              // does an ifeq/ifneq block count? Yes too when the condition is of an unknown kind: then at
+              // worst a symbol gets exported that didn't have to be, which is harmless
+              const applies = async (kind, test, want) => {
+                let hit;
+                const grep = test.match(/^\$\(shell grep -q "([^"\\[]+)" \$\(srctree\)\/(\S+); echo \$\$\?\)$/);
+                // "older/newer than X.Y", this kernel is 4.19
+                const version = test.match(/^\$\(shell test \$\(VERSION\) -(lt|gt) (\d+) -o \\\( \$\(VERSION\) -eq \2 -a \$\(PATCHLEVEL\) -(lt|le|gt|ge) (\d+) \\\) && echo y\)$/);
+                if (grep && want === '0') {
+                  // +?|(){} are ordinary characters for plain grep
+                  const re = new RegExp(grep[1].replace(/[+?|(){}]/g, '\\$&'));
+                  hit = ((await read(grep[2])) ?? '').split('\n').some((l) => re.test(l));
+                } else if (version && want === 'y') {
+                  const [, major, x, minor, y] = version;
+                  hit = is[major](4, +x) || (+x === 4 && is[minor](19, +y));
+                } else {
+                  return { on: true, known: false };
+                }
+                return { on: hit === (kind === 'ifeq'), known: true };
+              };
+
+              const problems = [];
+              const blocks = [];
+              let calls = 0;
+              const macro = /^define check_symbol_export\n[\s\S]*?^endef$/m;
+              if (!list.match(macro)?.[0].includes('grep -q -F "$$(_ARG1)" $$(_ARG2)'))
+                problems.push(unsure('looks for the symbols in a new way'));
+              for (const raw of list.replace(macro, '').split('\n')) {
+                const line = raw.trim();
+                if (!line || line.startsWith('#')) continue;
+                const cond = line.match(/^(ifeq|ifneq) \((.+),(\w+)\)$/);
+                const call = line.match(/^\$\(eval \$\(call check_symbol_export, *(static [^$]+?), *\$\(srctree\)\/([^\s,$]+), *[^$]+\)\)$/);
+                if (cond) {
+                  blocks.push(await applies(...cond.slice(1)));
+                } else if (line === 'else' && blocks.length) {
+                  const b = blocks.at(-1);
+                  if (b.known) b.on = !b.on;
+                } else if (line === 'endif' && blocks.length) {
+                  blocks.pop();
+                } else if (call) {
+                  calls++;
+                  const symbol = call[1].replace(/\s+/g, ' '); // as make's $(strip) does
+                  if (blocks.every((b) => b.on) && (await read(call[2]))?.includes(symbol))
+                    problems.push(`${call[2]}: remove "static" from "${symbol}", or the build stops`);
+                } else {
+                  problems.push(unsure(`has a line this check can't read: ${line}`));
+                }
+              }
+              if (!calls) problems.push(unsure('names no symbols any more'));
+              return problems;
+            };
 
             const rows = [];
+            const held = [];
             for (const branch of branches) {
               let headSha;
               try {
@@ -217,6 +292,16 @@ jobs:
                   rows.push([branch, sub.path, short(data.sha), short(tip.sha), 'up to date']);
                   continue;
                 }
+                if (sub.path === 'KernelSU') {
+                  const problems = await exportProblems(await readText(tip, EXPORTS, tip.sha),
+                    (path) => readText({ owner, repo }, path, headSha));
+                  if (problems.length) {
+                    held.push(`${branch}: KernelSU stays at ${short(data.sha)} instead of moving to ${short(tip.sha)}:\n`
+                      + problems.map((p) => `- ${p}`).join('\n'));
+                    rows.push([branch, sub.path, short(data.sha), short(tip.sha), `held back: ${problems.join('; ')}`]);
+                    continue;
+                  }
+                }
                 bumps.push({ sub, tip, from: data.sha, to: tip.sha });
               }
               if (!bumps.length) continue;
@@ -250,3 +335,5 @@ jobs:
                 ...rows,
               ])
               .write();
+            // a red run is what gets the owner an email; a dry run only reports
+            if (held.length) core[dryRun ? 'warning' : 'setFailed'](held.join('\n'));
