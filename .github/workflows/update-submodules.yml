@@ -32,7 +32,7 @@ on:
       branches:
         description: Branches to bump, separated by spaces
         type: string
-        default: resukisu resukisu-nethunter
+        default: resukisu
       sync_forks:
         description: Forks to sync with their upstream first, as owner/repo:branch separated by spaces (empty = none)
         type: string
@@ -143,7 +143,7 @@ jobs:
           script: |
             // dispatch inputs arrive as strings; a cron run has none and uses the defaults
             const inputs = context.payload.inputs ?? {};
-            const branches = String(inputs.branches ?? 'resukisu resukisu-nethunter').split(/[\s,]+/).filter(Boolean);
+            const branches = String(inputs.branches ?? 'resukisu').split(/[\s,]+/).filter(Boolean);
             const dryRun = String(inputs.dry_run ?? false) === 'true';
             const { owner, repo } = context.repo;
             const bot = { name: 'github-actions[bot]', email: '41898282+github-actions[bot]@users.noreply.github.com' };
