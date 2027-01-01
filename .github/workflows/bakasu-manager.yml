@@ -1,0 +1,286 @@
+name: Build BakaSU manager
+
+# Our own BakaSU (KernelSU) manager app for the A13: built from the KernelSU commit this branch pins,
+# so that app and kernel match, and signed with our own key. build_kernel.sh makes the kernels obey
+# only that key. How to make the key, and the order for updates: bakasu-manager/README.md.
+#
+#   build    follows KernelSU's own build-manager.yml and ksud.yml, but only for the 32-bit Android of
+#            the A13 (armeabi-v7a), under a package name of our own, unsigned. It runs other people's
+#            code (KernelSU, Rust crates, Gradle plugins), so it has no secrets, a read-only token and
+#            no access to the Actions cache.
+#   sign     is the only job that gets the key, from the protected environment bakasu-manager-signing,
+#            which waits for an approval first. It runs nothing but GitHub's own pinned actions,
+#            Google's apksigner from the runner image and our apk_cert.py.
+#   publish  makes the signed app the release "bakasu-manager", which the app's update check reads. It
+#            gets no key, only the right to write releases.
+#
+# Everything runs on GitHub's standard runner, which is free for a public repo. Only started by hand,
+# from resukisu; main has a stub of this file so that the "Run workflow" button exists.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: KernelSU commit to build, all 40 digits (empty = the one this branch pins, which its next kernel gets)
+        type: string
+      sign:
+        description: Sign the app with our key, which waits for your approval. Off - only the unsigned app, to see whether it still builds
+        type: boolean
+        default: true
+      publish:
+        description: Put the signed app into the release bakasu-manager, where the app's update check finds it. Off - it stays on the run page only
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+concurrency:
+  group: ${{ github.workflow }}
+
+env:
+  # The release the app's update check reads: the build job writes its address into the app, the
+  # publish job keeps the newest signed app in it.
+  MANAGER_RELEASE: bakasu-manager
+
+jobs:
+  build:
+    name: App, unsigned
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Android treats an app with another package name as another app, so never change this: updates
+      # would no longer install over the old one.
+      MANAGER_PACKAGE: belkoru.tamvide.losker
+    outputs:
+      apk: ${{ steps.apk.outputs.apk }}
+
+    steps:
+      - name: Checkout our manager files
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: kernel
+          sparse-checkout: bakasu-manager
+          persist-credentials: false
+
+      - name: Checkout KernelSU
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          commit=${COMMIT:-$(git -C kernel rev-parse HEAD:KernelSU)}
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a full commit: $commit"; exit 1; }
+          # with the whole history: app, ksud and kernel count the commits for their version number
+          git clone -q "$(git config -f kernel/.gitmodules submodule.KernelSU.url)" KernelSU
+          git -C KernelSU checkout -q --detach "$commit"
+          own=$(grep -xE '0x[0-9a-f]+:[0-9a-f]{64}' kernel/bakasu-manager/certificate.txt)
+          uapi=$(sed -nE 's/^static const __u32 KERNEL_SU_UAPI_VERSION = ([0-9]+);.*/\1/p' KernelSU/uapi/supercall.h)
+          [[ $uapi =~ ^[0-9]+$ ]] || { echo "::error::no UAPI version in KernelSU/uapi/supercall.h"; exit 1; }
+          {
+            echo "KSU_COMMIT=$commit"
+            echo "KSU_CODE=$((30000 + 700 + $(git -C KernelSU rev-list --count HEAD)))"
+            echo "KSU_UAPI=$uapi"
+            echo "OWN_SIGN=size: ${own%:*}, hash: ${own#*:}" # as ksud prints a certificate
+          } | tee -a "$GITHUB_ENV"
+
+      - name: Make it our own app
+        run: |
+          set -euo pipefail
+          # swap FILE REGEX TEXT: REGEX has to match exactly once and becomes TEXT
+          swap() {
+            FROM=$2 TO=$3 perl -0777 -pi -e 's/$ENV{FROM}/$ENV{TO}/g == 1 or die "::error::KernelSU changed $ARGV, this step has to follow\n"' "$1"
+          }
+          cd KernelSU/manager
+          data=common/src/main/java/org/bakasu/bakasu/data
+          # Home warns about an unofficial app unless it is signed with this certificate
+          swap "$data/shell/KsuCli.kt" 'size: 0x[0-9a-f]+, hash: [0-9a-f]{64}' "$OWN_SIGN"
+          # The update check reads our release instead of BakaSU's, whose app our kernels ignore. The
+          # beta check asks the same repository for a workflow it does not have, so it finds nothing.
+          swap "$data/update/ManagerUpdateRepository.kt" '"Baka-SU/BakaSU"' "\"$GITHUB_REPOSITORY\""
+          swap "$data/update/ManagerUpdateRepository.kt" '/releases/latest"' "/releases/tags/$MANAGER_RELEASE\""
+          # without a key this Gradle plugin signs with a throwaway one: take it out
+          swap mobile/build.gradle.kts '\n *alias\(libs\.plugins\.lsplugin\.apksign\)(?=\n)' ''
+          swap mobile/build.gradle.kts '\napksign \{\n[^}]*\n\}(?=\n)' ''
+          git --no-pager diff
+
+      # The tools and options of KernelSU's ksud.yml. Left out are the kernel modules and ksuinit, which
+      # ksud only needs to root a phone without a KernelSU kernel.
+      - name: ksud
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component rust-src --target armv7-linux-androideabi
+          rustup default nightly
+          cargo install cargo-ndk --locked
+          cd KernelSU/userspace/ksud
+          clang --target=aarch64-linux-gnu -c -nostdlib -o .lkm_image_bootstrap.o src/lkm_image_bootstrap.S
+          KSU_PACKAGE_NAME=$MANAGER_PACKAGE cargo ndk b -P 26 -t armv7-linux-androideabi -r --locked -Z build-std-features="optimize_for_size" -Z trim-paths
+          install -D -m 644 target/armv7-linux-androideabi/release/ksud ../../manager/common/src/main/jniLibs/armeabi-v7a/libksud.so
+
+      - name: App
+        run: |
+          set -euo pipefail
+          cd KernelSU/manager
+          JAVA_HOME=$JAVA_HOME_21_X64 ./gradlew :mobile:assembleRelease "-PKSU_PACKAGE_NAME=$MANAGER_PACKAGE"
+
+      - name: Check the app
+        id: apk
+        run: |
+          set -euo pipefail
+          tools=$(printf '%s\n' "$ANDROID_HOME"/build-tools/[0-9]* | sort -V | tail -n1)
+          # this name is also what the app's update check expects of a file in the release
+          apks=(KernelSU/manager/mobile/build/outputs/apk/release/BakaSU_*_"$KSU_CODE"-armeabi-v7a-release.apk)
+          [ ${#apks[@]} = 1 ] && [ -f "${apks[0]}" ] || { echo "::error::expected one APK, found: ${apks[*]}"; exit 1; }
+          mkdir unsigned && cp "${apks[0]}" unsigned/
+          apk=$(basename "${apks[0]}")
+
+          "$tools/aapt2" dump badging "unsigned/$apk" > badging.txt
+          head -n1 badging.txt
+          grep -q "^package: name='$MANAGER_PACKAGE' versionCode='$KSU_CODE' " badging.txt || { echo "::error::not $MANAGER_PACKAGE version $KSU_CODE"; exit 1; }
+          unzip -p "unsigned/$apk" lib/armeabi-v7a/libksud.so | strings -n 8 > ksud.txt
+          grep -oE "[0-9A-Za-z.-]+ \(uapi: $KSU_UAPI\)" ksud.txt || { echo "::error::ksud does not report UAPI $KSU_UAPI"; exit 1; }
+          unzip -p "unsigned/$apk" 'classes*.dex' > app.dex
+          for text in "$OWN_SIGN" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$MANAGER_RELEASE"; do
+            grep -qaF -- "$text" app.dex || { echo "::error::the app lacks: $text"; exit 1; }
+          done
+          verdict=$("$tools/apksigner" verify "unsigned/$apk" 2>&1 || true)
+          [[ $verdict == *"DOES NOT VERIFY"* ]] || { echo "::error::expected an unsigned APK, apksigner says: ${verdict:-it is signed}"; exit 1; }
+
+          echo "apk=$apk" >> "$GITHUB_OUTPUT"
+          {
+            echo "## BakaSU manager $KSU_CODE, UAPI $KSU_UAPI (unsigned)"
+            echo "- KernelSU commit: \`$KSU_COMMIT\`"
+            echo "- package: \`$MANAGER_PACKAGE\`, sha256 \`$(sha256sum "unsigned/$apk" | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the unsigned app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bakasu-manager-unsigned
+          path: unsigned
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign with our key
+    needs: build
+    if: inputs.sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: bakasu-manager-signing
+    env:
+      # from the job that ran other people's code: checked below, never pasted into a script
+      APK: ${{ needs.build.outputs.apk }}
+
+    steps:
+      - name: Checkout our manager files
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: bakasu-manager
+          persist-credentials: false
+
+      - name: Download the unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bakasu-manager-unsigned
+          path: unsigned
+
+      - name: Sign (v2 only, the kernel refuses anything else)
+        env:
+          KEYSTORE: ${{ secrets.BAKASU_MANAGER_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.BAKASU_MANAGER_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ $APK =~ ^BakaSU_[0-9A-Za-z.-]+_[0-9]+-armeabi-v7a-release\.apk$ ]] || { echo "::error::unexpected file name"; exit 1; }
+          if [ -z "$KEYSTORE" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::the environment bakasu-manager-signing lacks BAKASU_MANAGER_KEYSTORE or BAKASU_MANAGER_KEYSTORE_PASSWORD, see bakasu-manager/README.md"
+            exit 1
+          fi
+          tools=$(printf '%s\n' "$ANDROID_HOME"/build-tools/[0-9]* | sort -V | tail -n1)
+          mkdir signed
+          keystore=$RUNNER_TEMP/manager.p12
+          trap 'rm -f "$keystore"' EXIT
+          (umask 077; base64 -d <<< "$KEYSTORE" > "$keystore")
+          "$tools/apksigner" sign --ks "$keystore" --ks-pass env:KEYSTORE_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false \
+            --in "unsigned/$APK" --out "signed/$APK"
+
+      - name: Check it the way Android and the kernel do
+        run: |
+          set -euo pipefail
+          tools=$(printf '%s\n' "$ANDROID_HOME"/build-tools/[0-9]* | sort -V | tail -n1)
+          "$tools/apksigner" verify --verbose --print-certs "signed/$APK"
+          "$tools/zipalign" -c 4 "signed/$APK"
+          certificate=$(python3 -I bakasu-manager/apk_cert.py "signed/$APK")
+          grep -qxF -- "$certificate" bakasu-manager/certificate.txt || { echo "::error::signed with another key than the one our kernels obey: $certificate"; exit 1; }
+          {
+            echo "## Signed: $APK"
+            echo "- certificate \`$certificate\`, the one our kernels obey"
+            echo "- sha256 \`$(sha256sum "signed/$APK" | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # the APK itself, not a zip around it
+      - name: Upload the signed app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: signed/${{ needs.build.outputs.apk }}
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: Publish for the app's update check
+    needs: [build, sign]
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read # this run's artifacts
+      contents: write # the release
+    env:
+      APK: ${{ needs.build.outputs.apk }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout our manager files
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: bakasu-manager
+          persist-credentials: false
+
+      - name: Download the signed app and check it again
+        run: |
+          set -euo pipefail
+          [[ $APK =~ ^BakaSU_[0-9A-Za-z.-]+_[0-9]+-armeabi-v7a-release\.apk$ ]] || { echo "::error::unexpected file name"; exit 1; }
+          read -r id digest < <(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == $ENV.APK) | "\(.id) \(.digest)"') \
+            || { echo "::error::this run has no signed app"; exit 1; }
+          # the API serves an artifact uploaded with archive: false as the file itself
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$APK"
+          [ "sha256:$(sha256sum "$APK" | cut -d' ' -f1)" = "$digest" ] || { echo "::error::the download is not the signed app"; exit 1; }
+          tools=$(printf '%s\n' "$ANDROID_HOME"/build-tools/[0-9]* | sort -V | tail -n1)
+          "$tools/apksigner" verify "$APK"
+          certificate=$(python3 -I bakasu-manager/apk_cert.py "$APK")
+          grep -qxF -- "$certificate" bakasu-manager/certificate.txt || { echo "::error::only an app our kernels obey goes out, not one with $certificate"; exit 1; }
+
+      # A tag made with the workflow token starts no kernel build, and "latest" stays with the kernels.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          [[ $APK =~ _([0-9]+)-armeabi ]] && code=${BASH_REMATCH[1]}
+          unzip -p "$APK" lib/armeabi-v7a/libksud.so | strings -n 8 > ksud.txt
+          ksud=$(grep -m1 -oE '[0-9A-Za-z.-]+ \(uapi: [0-9]+\)' ksud.txt)
+          uapi=${ksud##* } uapi=${uapi%)}
+          {
+            echo "**BakaSU manager $code** for our A13 kernels with KernelSU UAPI $uapi, signed with our own key (ksud $ksud)."
+            echo
+            echo "If your kernel is older than UAPI $uapi, flash the new kernel first and restart, then install this app, open it once and restart again."
+            echo
+            echo "sha256 \`$(sha256sum "$APK" | cut -d' ' -f1)\`, [run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > notes.md
+          if gh release view "$MANAGER_RELEASE" > /dev/null 2>&1; then
+            gh release delete "$MANAGER_RELEASE" --cleanup-tag --yes
+          fi
+          gh release create "$MANAGER_RELEASE" "$APK" --target "$GITHUB_SHA" --latest=false \
+            --title "BakaSU manager $code, UAPI $uapi" --notes-file notes.md
+          echo "## Published: $(gh release view "$MANAGER_RELEASE" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"
