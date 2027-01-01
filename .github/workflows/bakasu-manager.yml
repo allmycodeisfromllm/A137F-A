@@ -1,0 +1,30 @@
+name: Build BakaSU manager
+
+# Dispatch-only copy on the default branch so the Actions "Run workflow" button exists at all. The app
+# is built by the resukisu branch's own bakasu-manager.yml, and only runs from resukisu can reach the
+# signing key; picking "main" in "Use workflow from" just prints a reminder. The inputs mirror the
+# real file's, so the form looks the same whichever branch is selected.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: KernelSU commit to build, all 40 digits (empty = the one this branch pins, which its next kernel gets)
+        type: string
+      sign:
+        description: Sign the app with our key, which waits for your approval. Off - only the unsigned app, to see whether it still builds
+        type: boolean
+        default: true
+      publish:
+        description: Put the signed app into the release bakasu-manager, where the app's update check finds it. Off - it stays on the run page only
+        type: boolean
+        default: true
+
+jobs:
+  info:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pick a feature branch
+        run: |
+          echo "This builds our own BakaSU manager app from the KernelSU commit a kernel branch pins."
+          echo "In 'Use workflow from', choose resukisu - not main."
+          echo "main carries this file only so the Run workflow button appears."
