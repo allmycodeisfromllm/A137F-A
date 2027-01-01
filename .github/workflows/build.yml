@@ -157,5 +157,6 @@ jobs:
           files: ${{ steps.pack.outputs.zip }}
           fail_on_unmatched_files: true
           body: |
-            Flash with TWRP or the ReSukiSU manager.
+            This kernel gives root to our own BakaSU manager only, install it first: https://github.com/${{ github.repository }}/releases/tag/bakasu-manager
+            Flash with TWRP or from the manager you use now.
             Kernel source: https://github.com/${{ github.repository }}/tree/${{ env.RELEASE_TAG }}
